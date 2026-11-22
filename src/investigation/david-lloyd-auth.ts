@@ -80,7 +80,7 @@ export function validateDlJwt(token: string, keys: SigningKeys, kind: 'access' |
 }
 
 export async function loginDavidLloyd(credentials: { username: string; password: string }, vault: Vault,
-  http: Http = fetch, now = Date.now()): Promise<{ stored: true; refreshAvailable: boolean; expiresAt: string }> {
+  http: Http = fetch, now = Date.now(), verify?: (tokens: DlTokens) => Promise<void>): Promise<{ stored: true; refreshAvailable: boolean; expiresAt: string }> {
   if (!credentials.username.trim() || !credentials.password || credentials.username.length > 320 ||
     credentials.password.length > 4096) throw new SafeError('DL_CREDENTIALS_INVALID');
   const primary = await request(http, DL_OIDC.authn, { method: 'POST',
@@ -127,8 +127,20 @@ export async function loginDavidLloyd(credentials: { username: string; password:
   const access = validateDlJwt(result.access_token, keys, 'access', now);
   const tokens: DlTokens = { accessToken: result.access_token, refreshToken: result.refresh_token,
     expiresAt: Math.min(access.expiresAt, now + result.expires_in * 1000), obtainedAt: now };
+  await verify?.(tokens);
   await vault.set(DL_TOKEN_KEY, tokens);
   return { stored: true, refreshAvailable: !!tokens.refreshToken, expiresAt: new Date(tokens.expiresAt).toISOString() };
+}
+
+/** An explicitly supplied cloud variable encodes the phone in its name and the password in its value. */
+export async function loginDavidLloydFromEnvironment(env: NodeJS.ProcessEnv, vault: Vault,
+  verify: (tokens: DlTokens) => Promise<void>, http: Http = fetch, now = Date.now()) {
+  const keys = Object.keys(env).filter(key => /^_[1-9]\d{6,14}$/.test(key));
+  if (keys.length !== 1) throw new SafeError('DL_CLOUD_LOGIN_REQUIRES_ONE_PHONE_BINDING');
+  const key = keys[0]!;
+  const password = env[key];
+  if (!password) throw new SafeError('DL_CLOUD_LOGIN_PASSWORD_MISSING');
+  return loginDavidLloyd({ username: `+${key.slice(1)}`, password }, vault, http, now, verify);
 }
 
 export async function loadDavidLloydTokens(vault: Vault, http: Http = fetch, now = Date.now(), forceRefresh = false): Promise<DlTokens | undefined> {

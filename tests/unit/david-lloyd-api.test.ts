@@ -1,7 +1,7 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { DavidLloydReadApi, DL_API, pilotCandidates } from '../../src/investigation/david-lloyd-api.js';
-import { DL_OIDC, DL_TOKEN_KEY, loadDavidLloydTokens, loginDavidLloyd, validateDlJwt } from '../../src/investigation/david-lloyd-auth.js';
+import { DL_OIDC, DL_TOKEN_KEY, loadDavidLloydTokens, loginDavidLloyd, loginDavidLloydFromEnvironment, validateDlJwt } from '../../src/investigation/david-lloyd-auth.js';
 import type { Vault } from '../../src/security/vault.js';
 
 const now = Date.parse('2026-11-13T12:00:00Z');
@@ -54,6 +54,33 @@ function fixture() {
 }
 
 describe('independent David Lloyd authentication', () => {
+  it('decodes the cloud phone variable name once and passes its exact value as the password', async () => {
+    const f = fixture();
+    const verify = vi.fn(async () => { expect(f.vault.set).not.toHaveBeenCalled(); });
+    const result = await loginDavidLloydFromEnvironment({ _447700900123: '_fixture+password', OTHER: 'ignored' }, f.vault, verify, f.http, now);
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(f.http.mock.calls[0]![1]!.body as string)).toEqual({
+      username: '+447700900123', password: '_fixture+password',
+    });
+    expect(JSON.stringify([result, ...f.secrets.values()])).not.toMatch(/447700900123|_fixture\+password/);
+  });
+  it.each([
+    [{ _NOT_A_PHONE: 'fixture' }, 'DL_CLOUD_LOGIN_REQUIRES_ONE_PHONE_BINDING'],
+    [{ _447700900123: 'fixture', _447700900124: 'another' }, 'DL_CLOUD_LOGIN_REQUIRES_ONE_PHONE_BINDING'],
+    [{ _447700900123: '' }, 'DL_CLOUD_LOGIN_PASSWORD_MISSING'],
+  ] as const)('rejects absent, ambiguous or incomplete cloud credentials without a request', async (env, code) => {
+    const f = fixture();
+    await expect(loginDavidLloydFromEnvironment(env, f.vault, async () => {}, f.http, now)).rejects.toThrow(code);
+    expect(f.http).not.toHaveBeenCalled();
+  });
+  it('keeps existing cloud tokens if the new account cannot be verified', async () => {
+    const f = fixture();
+    f.secrets.set(DL_TOKEN_KEY, { prior: true });
+    const verify = async () => { throw new Error('fixture account rejected'); };
+    await expect(loginDavidLloydFromEnvironment({ _447700900123: 'fixture' }, f.vault, verify, f.http, now))
+      .rejects.toThrow('fixture account rejected');
+    expect(f.secrets.get(DL_TOKEN_KEY)).toEqual({ prior: true });
+  });
   it('performs primary auth, state/nonce/PKCE, verifies JWTs and stores only tokens', async () => {
     const f = fixture();
     const result = await loginDavidLloyd({ username: 'fixture-user', password: 'fixture-password-secret' }, f.vault, f.http, now);

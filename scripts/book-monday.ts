@@ -1,14 +1,15 @@
 import { createInterface } from 'node:readline/promises';
 import { Temporal } from '@js-temporal/polyfill';
 import { z } from 'zod';
-import { KeychainVault } from '../src/security/vault.js';
+import { KeychainVault, type Vault } from '../src/security/vault.js';
 import { CloudBookingVault } from '../src/security/cloud-booking-vault.js';
 import { isAbsolute, join } from 'node:path';
 import { stat } from 'node:fs/promises';
 import { juniorBookingKey } from '../src/classes/junior-booking.js';
 import { State } from '../src/state.js';
 import { SafeError, safeMessage } from '../src/security/errors.js';
-import { loadDavidLloydTokens } from '../src/investigation/david-lloyd-auth.js';
+import { loadDavidLloydTokens, loginDavidLloydFromEnvironment } from '../src/investigation/david-lloyd-auth.js';
+import { DavidLloydReadApi } from '../src/investigation/david-lloyd-api.js';
 import { ensureSigningCredentials, registerOwnClient, signingHeaders } from '../src/investigation/david-lloyd-signing.js';
 import { prepareScheduledClassClient } from '../src/classes/scheduled-client.js';
 import { DirectClassTransport, type CallEvidence } from '../src/classes/controlled-booking.js';
@@ -21,11 +22,54 @@ const args = process.argv.slice(2), command = args[0] ?? 'interactive';
 let state: State | undefined, prompt: ReturnType<typeof createInterface> | undefined;
 const calls: CallEvidence[] = [];
 const clean = (text: string) => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
-const help = 'Open Book Monday classes.command, or run npm run classes:monday.\nNext weekly openings: npm run classes:monday -- next-releases\nRun one due slot: npm run classes:monday -- release-slot 17:10 (or 18:10)\nRead-only preview: npm run classes:monday -- preview YYYY-MM-DD\nInteractive review: npm run classes:monday -- interactive [YYYY-MM-DD]\nTimes: 17:10 and 18:10, Edinburgh Corstorphine, verified ages 3–5, £0 only.\nNo recurring schedule is activated.';
+const help = 'Open Book Monday classes.command, or run npm run classes:monday.\nNext weekly openings: npm run classes:monday -- next-releases\nRun one due slot: npm run classes:monday -- release-slot 17:10 (or 18:10)\nCloud sign-in without booking: npm run classes:monday -- cloud-login\nRead-only preview: npm run classes:monday -- preview YYYY-MM-DD\nInteractive review: npm run classes:monday -- interactive [YYYY-MM-DD]\nTimes: 17:10 and 18:10, Edinburgh Corstorphine, verified ages 3–5, £0 only.\nNo recurring schedule is activated.';
+const secretFile = process.env.PAIOS_BOOKING_CREDENTIALS_FILE;
+async function requireCloudState() {
+  const dir = process.env.PAIOS_STATE_DIR;
+  if (!secretFile || !dir || !isAbsolute(dir) || !(await stat(join(dir, 'state.sqlite')).catch(() => undefined))?.isFile()) {
+    throw new SafeError('CLOUD_SECRET_BINDING_AND_EXISTING_ATTEMPT_STORE_REQUIRED');
+  }
+  return secretFile;
+}
+async function loadVerifiedChild(vault: Vault): Promise<ChildBinding> {
+  const schema = z.object({ encodedContactId: z.string().min(1), expectedFirstName: z.string().min(1) });
+  const parsed = schema.safeParse(await vault.get('junior-self-service-child') ?? await vault.get('junior-now-1710-scope'));
+  if (!parsed.success) throw new SafeError('MONDAY_VERIFIED_CHILD_BINDING_REQUIRED');
+  return parsed.data;
+}
 try {
   if (['help', '--help', '-h'].includes(command)) { console.log(help); }
   else if (command === 'next-releases' && args.length === 1) {
     console.log(JSON.stringify(nextMondayReleases(Temporal.Now.instant()), null, 2));
+  }
+  else if (command === 'cloud-login' && args.length === 1) {
+    if (process.env.LIVE_BOOKING_ENABLED === 'true') throw new SafeError('DISABLE_LIVE_BOOKING_BEFORE_CLOUD_LOGIN');
+    const file = await requireCloudState();
+    state = new State();
+    const vault = await CloudBookingVault.open(file, state);
+    const binding = await loadVerifiedChild(vault);
+    const store = state;
+    const result = await store.locked('scheduled-dl-client', async () => {
+      if (['scheduled-dl-token-refresh', 'david-lloyd-own-client-registration'].some(key =>
+        store.get<{ phase: string }>(key)?.phase === 'unknown')) throw new SafeError('DL_CLOUD_AUTH_RECONCILIATION_REQUIRED');
+      await loginDavidLloydFromEnvironment(process.env, vault, async token => {
+        const member = await new DavidLloydReadApi(token.accessToken).memberAccess();
+        if (!token.refreshToken || !member.memberReadAccepted || !member.homeClubMatchesCorstorphine || !member.classBookingRight) {
+          throw new SafeError('DL_CLOUD_MEMBER_UNVERIFIED');
+        }
+        const transport = new DirectClassTransport(token.accessToken, calls, fetch, { documentedHeaders: true });
+        const associates = z.object({ members: z.array(z.object({ encodedContactId: z.string() })) })
+          .safeParse(await transport.call('GET', '/members/me/associates'));
+        if (!associates.success || associates.data.members.filter(member => member.encodedContactId === binding.encodedContactId).length !== 1) {
+          throw new SafeError('DL_CLOUD_LINKED_CHILD_UNVERIFIED');
+        }
+      });
+      if (store.get<{ phase: string }>('scheduled-dl-token-refresh')?.phase === 'declined') {
+        store.set('scheduled-dl-token-refresh', { phase: 'verified', at: new Date().toISOString(), source: 'explicit-cloud-login' });
+      }
+      return { memberAuthenticationVerified: true, refreshAvailable: true, signedIdentityVerified: false, bookingWrites: 0, calendarWrites: 0 };
+    });
+    console.log(JSON.stringify(result));
   }
   else {
     if (!['interactive', 'preview', 'release-slot'].includes(command) || args.length > 2 || (command === 'preview' && !args[1])) throw new SafeError('MONDAY_COMMAND_INVALID');
@@ -42,21 +86,10 @@ try {
       }
     }
     mondayDate(date!);
-    const secretFile = process.env.PAIOS_BOOKING_CREDENTIALS_FILE;
-    if (secretFile || process.platform !== 'darwin') {
-      const dir = process.env.PAIOS_STATE_DIR;
-      if (!secretFile || !dir || !isAbsolute(dir) || !(await stat(join(dir, 'state.sqlite')).catch(() => undefined))?.isFile()) {
-        throw new SafeError('CLOUD_SECRET_BINDING_AND_EXISTING_ATTEMPT_STORE_REQUIRED');
-      }
-    }
+    if (secretFile || process.platform !== 'darwin') await requireCloudState();
     state = new State();
     const vault = secretFile ? await CloudBookingVault.open(secretFile, state) : new KeychainVault();
-    // Reuse only the private verified child binding, never the old booking consent.
-    const bindingSchema = z.object({ encodedContactId: z.string().min(1), expectedFirstName: z.string().min(1) });
-    const bindingRaw = await vault.get('junior-self-service-child') ?? await vault.get('junior-now-1710-scope');
-    const bindingParsed = bindingSchema.safeParse(bindingRaw);
-    if (!bindingParsed.success) throw new SafeError('MONDAY_VERIFIED_CHILD_BINDING_REQUIRED');
-    const binding: ChildBinding = bindingParsed.data;
+    const binding = await loadVerifiedChild(vault);
     const token = await loadDavidLloydTokens(vault);
     if (!token) throw new SafeError('DL_REAUTHENTICATION_REQUIRED');
     const calendar = await connectCalendar(vault, state), familyId = state.get<string>('family-calendar');
