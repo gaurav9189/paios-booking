@@ -9,6 +9,7 @@
   "scripts": {
     "build": "tsc --noEmit",
     "test": "vitest run",
+    "classes:monday": "node --import tsx scripts/book-monday.ts",
     "classes:releases": "node --import tsx scripts/classes-releases.ts"
   },
   "dependencies": {
