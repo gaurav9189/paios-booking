@@ -24,6 +24,12 @@ const calls: CallEvidence[] = [];
 const clean = (text: string) => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
 const help = 'Open Book Monday classes.command, or run npm run classes:monday.\nNext weekly openings: npm run classes:monday -- next-releases\nRun one due slot: npm run classes:monday -- release-slot 17:10 (or 18:10)\nCloud sign-in without booking: npm run classes:monday -- cloud-login\nRead-only preview: npm run classes:monday -- preview YYYY-MM-DD\nInteractive review: npm run classes:monday -- interactive [YYYY-MM-DD]\nTimes: 17:10 and 18:10, Edinburgh Corstorphine, verified ages 3–5, £0 only.\nNo recurring schedule is activated.';
 const secretFile = process.env.PAIOS_BOOKING_CREDENTIALS_FILE;
+const requireDlMember = async (accessToken: string) => {
+  const member = await new DavidLloydReadApi(accessToken).memberAccess();
+  if (!member.memberReadAccepted || !member.homeClubMatchesCorstorphine || !member.classBookingRight) {
+    throw new SafeError('DL_CLOUD_MEMBER_UNVERIFIED');
+  }
+};
 async function requireCloudState() {
   const dir = process.env.PAIOS_STATE_DIR;
   if (!secretFile || !dir || !isAbsolute(dir) || !(await stat(join(dir, 'state.sqlite')).catch(() => undefined))?.isFile()) {
@@ -42,6 +48,26 @@ try {
   else if (command === 'next-releases' && args.length === 1) {
     console.log(JSON.stringify(nextMondayReleases(Temporal.Now.instant()), null, 2));
   }
+  else if (command === 'cloud-login-check' && args.length === 1) {
+    if (process.env.LIVE_BOOKING_ENABLED === 'true') throw new SafeError('DISABLE_LIVE_BOOKING_BEFORE_CLOUD_LOGIN');
+    const transient = new Map<string, unknown>();
+    const vault: Vault = {
+      get: async <T>(key: string) => transient.get(key) as T | undefined,
+      set: async (key, value) => { transient.set(key, value); },
+      delete: async key => { transient.delete(key); },
+    };
+    try {
+      await loginDavidLloydFromEnvironment(process.env, vault, async token => {
+        if (!token.refreshToken) throw new SafeError('DL_CLOUD_REFRESH_TOKEN_MISSING');
+        await requireDlMember(token.accessToken);
+      });
+      const fresh = await loadDavidLloydTokens(vault, fetch, Date.now(), true);
+      if (!fresh) throw new SafeError('DL_FRESH_TOKEN_UNVERIFIED');
+      await requireDlMember(fresh.accessToken);
+      console.log(JSON.stringify({ memberAuthenticationVerified: true, forcedRefreshVerified: true,
+        signedIdentityVerified: false, credentialsPersisted: false, bookingWrites: 0 }));
+    } finally { transient.clear(); }
+  }
   else if (command === 'cloud-login' && args.length === 1) {
     if (process.env.LIVE_BOOKING_ENABLED === 'true') throw new SafeError('DISABLE_LIVE_BOOKING_BEFORE_CLOUD_LOGIN');
     const file = await requireCloudState();
@@ -53,10 +79,8 @@ try {
       if (['scheduled-dl-token-refresh', 'david-lloyd-own-client-registration'].some(key =>
         store.get<{ phase: string }>(key)?.phase === 'unknown')) throw new SafeError('DL_CLOUD_AUTH_RECONCILIATION_REQUIRED');
       await loginDavidLloydFromEnvironment(process.env, vault, async token => {
-        const member = await new DavidLloydReadApi(token.accessToken).memberAccess();
-        if (!token.refreshToken || !member.memberReadAccepted || !member.homeClubMatchesCorstorphine || !member.classBookingRight) {
-          throw new SafeError('DL_CLOUD_MEMBER_UNVERIFIED');
-        }
+        if (!token.refreshToken) throw new SafeError('DL_CLOUD_REFRESH_TOKEN_MISSING');
+        await requireDlMember(token.accessToken);
         const transport = new DirectClassTransport(token.accessToken, calls, fetch, { documentedHeaders: true });
         const associates = z.object({ members: z.array(z.object({ encodedContactId: z.string() })) })
           .safeParse(await transport.call('GET', '/members/me/associates'));
@@ -92,15 +116,20 @@ try {
     const binding = await loadVerifiedChild(vault);
     const token = await loadDavidLloydTokens(vault);
     if (!token) throw new SafeError('DL_REAUTHENTICATION_REQUIRED');
-    const calendar = await connectCalendar(vault, state), familyId = state.get<string>('family-calendar');
-    if (!familyId) throw new SafeError('FAMILY_CALENDAR_REQUIRED');
-    await calendar.assertFamily(familyId);
+    const dlOnly = !!release && process.env.PAIOS_BOOKING_DL_ONLY === 'true';
+    let family: { calendar: Awaited<ReturnType<typeof connectCalendar>>; id: string } | undefined;
+    if (!dlOnly) {
+      const calendar = await connectCalendar(vault, state), id = state.get<string>('family-calendar');
+      if (!id) throw new SafeError('FAMILY_CALENDAR_REQUIRED');
+      await calendar.assertFamily(id);
+      family = { calendar, id };
+    }
     const readTransport = new DirectClassTransport(token.accessToken, calls, fetch, { documentedHeaders: true });
-    const conflictCount = async (start: string, end: string) => (await calendar.busy(familyId, [], start, end)).length;
+    const conflictCount = async (start: string, end: string) => family ? (await family.calendar.busy(family.id, [], start, end)).length : 0;
     const now = () => Temporal.Now.instant();
     const deps: MondayRunDeps = { state, vault, now, transport: readTransport, conflictCount,
       liveEnabled: () => state!.get('live-booking-kill') !== true && (release ? process.env.LIVE_BOOKING_ENABLED === 'true' : process.env.LIVE_BOOKING_ENABLED !== 'false'),
-      onResult: result => console.log(`\n${result.time}: confirmed${result.reused ? ' (existing reservation)' : ''}; Family calendar verified.`),
+      onResult: result => console.log(`\n${result.time}: confirmed${result.reused ? ' (existing reservation)' : ''}${result.familyCalendarReadback ? ' and Family calendar verified' : ''}.`),
       signedTransport: async scope => {
         const prior = state!.get<{ phase: string; codes?: string[] }>('david-lloyd-own-client-registration');
         if (release) {
@@ -127,6 +156,8 @@ try {
           signingHeaders: (method, path, body) => signingHeaders(credentials, method, path, body) });
       },
       mirror: async (scope, proof) => {
+        if (!family) return false;
+        const { calendar, id: familyId } = family;
         await calendar.putEvent(familyId, proof.key, { summary: `${scope.title} — confirmed`, location: 'David Lloyd Edinburgh Corstorphine',
           description: 'Confirmed junior class booking.', transparency: 'opaque',
           start: { dateTime: proof.start, timeZone: 'Europe/London' }, end: { dateTime: proof.end, timeZone: 'Europe/London' },

@@ -119,7 +119,7 @@ function sameTarget(scope: JuniorScope, target: Target) {
 export type MondayResult = { time: string; title: string; confirmed: boolean; familyCalendarReadback: boolean; reused: boolean };
 export type MondayRunDeps = ReadDeps & { state: State; vault: Vault; liveEnabled: () => boolean;
   signedTransport: (scope: JuniorScope) => Promise<ClassTransport>;
-  mirror: (scope: JuniorScope, proof: Awaited<ReturnType<typeof bookJuniorClass>>) => Promise<void>;
+  mirror: (scope: JuniorScope, proof: Awaited<ReturnType<typeof bookJuniorClass>>) => Promise<void | false>;
   onResult?: (result: MondayResult) => void };
 
 /** Exact reviewed approval only. Sequential: stop after any uncertain provider/calendar outcome. */
@@ -177,8 +177,8 @@ function executeReviewedSlots(review: MondayReview, deps: MondayRunDeps, now: Te
           if (!deps.liveEnabled()) throw new SafeError('JUNIOR_LIVE_DISABLED');
           proof = await bookJuniorClass(scope, { ...base, transport: await deps.signedTransport(scope), liveEnabled: deps.liveEnabled });
         }
-        await deps.mirror(scope, proof);
-        const result = { time: slot.time, title: scope.title, confirmed: true, familyCalendarReadback: true, reused: slot.status === 'confirmed' };
+        const familyCalendarReadback = (await deps.mirror(scope, proof)) !== false;
+        const result = { time: slot.time, title: scope.title, confirmed: true, familyCalendarReadback, reused: slot.status === 'confirmed' };
         results.push(result);
         deps.state.set(evidenceKey, { date: review.date, startedAt: now.toString(), status: results.length === review.slots.length ? 'confirmed' : 'partial', results });
         deps.onResult?.(result);

@@ -98,6 +98,16 @@ describe('self-service Monday junior control', () => {
       ['2027-04-12', '2027-04-03T16:10:00Z'], ['2027-04-05', '2027-03-27T18:10:00Z'],
     ]);
   });
+  it('reports provider confirmation without claiming calendar verification in DL-only operation', async () => {
+    const f = fixture();
+    try {
+      const out = await executeDueMondayRelease('17:10', f.binding, { ...f.deps,
+        now: () => Temporal.Instant.from('2026-11-14T17:10:00Z'), mirror: async () => false });
+      expect(out).toEqual([expect.objectContaining({ confirmed: true, familyCalendarReadback: false })]);
+      expect(f.bookings).toHaveLength(1);
+      expect(f.deps.signedTransport).toHaveBeenCalledTimes(1);
+    } finally { f.state.close(); }
+  });
   it('cannot submit when a calendar check finishes outside the permitted release window', async () => {
     const f = fixture();
     try {
