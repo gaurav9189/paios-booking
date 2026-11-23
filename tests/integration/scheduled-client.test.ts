@@ -2,7 +2,7 @@ import {afterEach,describe,expect,it,vi} from 'vitest';
 import {State} from '../../src/state.js';
 import type {Vault} from '../../src/security/vault.js';
 import type {JuniorScope} from '../../src/classes/junior-booking.js';
-import {prepareScheduledClassClient,weeklyAuthPolicyKey} from '../../src/classes/scheduled-client.js';
+import {prepareReviewedClassClient,prepareScheduledClassClient,weeklyAuthPolicyKey} from '../../src/classes/scheduled-client.js';
 import {SafeError} from '../../src/security/errors.js';
 const now=Date.parse('2026-11-28T17:10:00Z');
 afterEach(()=>vi.useRealTimers());
@@ -42,6 +42,16 @@ function fixture(){
  return{state,vault,values,scope,credentials,token,loadTokens,http,sent};
 }
 describe('standing weekly own-client authentication',()=>{
+ it('renews and verifies the same device after a local exact selection, with no cloud policy dependency',async()=>{
+  const f=fixture();f.values.delete(weeklyAuthPolicyKey);f.state.set('david-lloyd-own-client-registration',{phase:'declined',codes:['device_mismatch']});
+  try{
+   const scope={...f.scope,source:'self-service-exact-session-review' as const};
+   const ready=await prepareReviewedClassClient(scope,f.vault,f.state,{loadTokens:f.loadTokens,http:f.http},now);
+   expect(f.sent).toEqual([true,false]);
+   expect(ready.evidence).toMatchObject({forcedTokenRefresh:true,identityVerified:true,recoveredMismatch:true,standingApprovalUsed:false});
+   expect(ready.credentials.clientId).toBe(f.credentials.clientId);
+  }finally{f.state.close();}
+ });
  it('forces refresh even for an unexpired token, uses the fresh token and checks the stable own identity',async()=>{
   const f=fixture();try{
    const r=await prepareScheduledClassClient(f.scope,f.vault,f.state,{loadTokens:f.loadTokens,http:f.http},now);

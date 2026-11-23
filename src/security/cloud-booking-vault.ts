@@ -17,7 +17,12 @@ export class CloudBookingVault implements Vault {
   static async open(file: string, state: State) {
     if (!isAbsolute(file)) throw new SafeError('CLOUD_SECRET_BINDING_REQUIRED');
     try {
-      const binding = bindingSchema.parse(JSON.parse(await readFile(file, 'utf8')));
+      return CloudBookingVault.fromBinding(JSON.parse(await readFile(file, 'utf8')), state);
+    } catch { throw new SafeError('CLOUD_SECRET_BINDING_INVALID'); }
+  }
+  static fromBinding(value: unknown, state: State) {
+    try {
+      const binding = bindingSchema.parse(value);
       const key = Buffer.from(binding.encryptionKey, 'base64');
       if (key.length !== 32 || key.toString('base64') !== binding.encryptionKey) throw Error();
       return new CloudBookingVault(state, key, binding.initialValues);

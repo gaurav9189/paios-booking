@@ -4,7 +4,7 @@ import { SafeError, safeMessage } from '../security/errors.js';
 import type { Vault } from '../security/vault.js';
 import type { State } from '../state.js';
 import type { ClassTransport } from './controlled-booking.js';
-import { bookJuniorClass, juniorBookingKey, juniorScopeSchema, type JuniorScope } from './junior-booking.js';
+import { bookJuniorClass, juniorBaseBookingKey, juniorBookingKey, juniorScopeSchema, previousJuniorBookingKey, sameJuniorReservationReference, type JuniorScope } from './junior-booking.js';
 import { dueMondayRelease, mondayTimes as times, type MondayTime } from './weekly-release.js';
 
 type Target = Omit<JuniorScope, 'source' | 'approvedAt' | 'expiresAt'>;
@@ -13,7 +13,7 @@ export type MondaySlot = { time: string; title?: string; endTime?: string; targe
   status: 'ready' | 'confirmed' | 'blocked'; reasons: string[]; spaces?: number; release?: string };
 export type MondayReview = { date: string; checkedAt: string; childFirstName: string; slots: MondaySlot[] };
 type ReadDeps = { transport: ClassTransport; now: () => Temporal.Instant;
-  conflictCount: (start: string, end: string) => Promise<number> };
+  conflictCount: (start: string, end: string) => Promise<number>; rebookingState?: State };
 function parse<T>(schema: z.ZodType<T>, value: unknown, stage: string): T {
   const result = schema.safeParse(value);
   if (!result.success) throw new SafeError(`MONDAY_${stage}_RESPONSE_INVALID`);
@@ -36,6 +36,23 @@ const bookingSchema = z.object({ siteId: z.number(), bookedMemberEncodedContactI
   bookingReference: z.string(), date: z.string(), startTime: z.string(), duration: z.number(), type: z.string(),
   details: z.object({ courseInstanceId: z.number().optional() }).optional() });
 
+function inspectPreviousBooking(state: State, target: Target, cancelled: Array<z.infer<typeof bookingSchema>>): string | undefined {
+  const base = juniorBaseBookingKey(target), active = state.get<string>(base + '-active-generation') ?? base;
+  const prior = state.get<{ phase: string; reference?: string }>(active);
+  if (active === base && !prior) {
+    return cancelled.length ? 'David Lloyd shows an earlier cancellation without a verified PAIOS record' : undefined;
+  }
+  const generation = active === base ? 1 : Number(active.match(new RegExp('^' + base + '-rebook-([1-9][0-9]*)$'))?.[1]) + 1;
+  const reference = prior?.reference;
+  if (!reference || prior.phase !== 'confirmed' || generation < 1 || generation > 100 || !Number.isInteger(generation) ||
+    cancelled.filter(booking => sameJuniorReservationReference(reference, booking.bookingReference)).length !== 1) {
+    return 'The previous booking needs to be verified before booking this class again';
+  }
+  const rebooking = { generation, previousReference: reference };
+  if (state.get(juniorBookingKey({ ...target, rebooking }))) return 'An earlier rebooking attempt needs verification';
+  target.rebooking = rebooking;
+}
+
 /** GET-only discovery. Names are descriptive; provider age metadata selects candidates. */
 export async function reviewMondayClasses(value: string, binding: ChildBinding, deps: ReadDeps, onlyTime?: MondayTime): Promise<MondayReview> {
   const date = mondayDate(value), now = deps.now(), api = deps.transport;
@@ -53,9 +70,10 @@ export async function reviewMondayClasses(value: string, binding: ChildBinding, 
   if (age < 3 || age > 5) throw new SafeError('JUNIOR_MEMBER_INELIGIBLE');
   const timetable = parse(z.object({ sessionsDetails: z.array(sessionSchema).max(10000) }),
     await api.call('GET', '/clubs/42/sessions/timetable'), 'TIMETABLE').sessionsDetails;
-  const bookings = parse(z.object({ bookings: z.array(bookingSchema) }),
+  const childBookings = parse(z.object({ bookings: z.array(bookingSchema) }),
     await api.call('GET', '/members/me/bookings?include-others-i-can-book-for'), 'BOOKINGS').bookings
-    .filter(b => b.bookedMemberEncodedContactId === binding.encodedContactId && b.status !== 'cancelled');
+    .filter(b => b.bookedMemberEncodedContactId === binding.encodedContactId);
+  const bookings = childBookings.filter(b => b.status !== 'cancelled');
   const occupancy = parse(z.object({ sessionsOccupancy: z.array(z.object({ courseInstanceId: z.number(),
     currentOccupancy: z.number().nullish(), maxOccupancy: z.number().nullish() })) }),
     await api.call('GET', '/clubs/42/sessions/occupancy'), 'OCCUPANCY').sessionsOccupancy;
@@ -98,7 +116,15 @@ export async function reviewMondayClasses(value: string, binding: ChildBinding, 
     }
     const target: Target | undefined = validCapacity ? { siteId: 42, date: value, startTime: time, title: session.name,
       durationMinutes: session.duration, courseId: session.courseId, courseInstanceId: session.courseInstanceId,
-      ...binding, minAge: 3, maxAge: 5, maxOccupancy: count!.maxOccupancy!, maxFeePence: 0 } : undefined;
+      encodedContactId: binding.encodedContactId, expectedFirstName: binding.expectedFirstName,
+      minAge: 3, maxAge: 5, maxOccupancy: count!.maxOccupancy!, maxFeePence: 0 } : undefined;
+    if (target && !confirmed && deps.rebookingState) {
+      const cancelled = childBookings.filter(b => b.status === 'cancelled' && b.type === 'session' && b.siteId === target.siteId &&
+        b.date === target.date && b.startTime === target.startTime && b.duration === target.durationMinutes &&
+        b.details?.courseInstanceId === target.courseInstanceId);
+      const issue = inspectPreviousBooking(deps.rebookingState, target, cancelled);
+      if (issue) reasons.push(issue);
+    }
     slots.push({ time, title: session.name, endTime: end.toPlainTime().toString({ smallestUnit: 'minute' }), target,
       status: reasons.length ? 'blocked' : confirmed ? 'confirmed' : 'ready', reasons,
       spaces: count?.maxOccupancy != null && count.currentOccupancy != null ? Math.max(0, count.maxOccupancy - count.currentOccupancy) : undefined,
@@ -113,7 +139,9 @@ export function publicMondayReview(review: MondayReview) {
     slots: review.slots.map(({ target: _private, ...slot }) => slot), bookingMutations: 0, recurrenceEnabled: false };
 }
 function sameTarget(scope: JuniorScope, target: Target) {
-  return Object.entries(target).every(([key, value]) => scope[key as keyof JuniorScope] === value);
+  return Object.entries(target).every(([key, value]) => key === 'rebooking'
+    ? scope.rebooking?.generation === target.rebooking?.generation && scope.rebooking?.previousReference === target.rebooking?.previousReference
+    : scope[key as keyof JuniorScope] === value);
 }
 
 export type MondayResult = { time: string; title: string; confirmed: boolean; familyCalendarReadback: boolean; reused: boolean };
@@ -131,6 +159,20 @@ export async function executeMondayReview(review: MondayReview, confirmation: st
   if (age < 0 || age > 600000) throw new SafeError('MONDAY_REVIEW_EXPIRED');
   if (review.slots.length !== 2 || review.slots.some((s, i) => s.time !== times[i] || s.status === 'blocked' || !s.target)) throw new SafeError('MONDAY_REVIEW_BLOCKED');
   return executeReviewedSlots(review, deps, now, 'self-service-exact-session-review');
+}
+
+/** The numbered command is the user's confirmation of the same displayed review. */
+export async function executeMondaySelection(review: MondayReview, selection: string, deps: MondayRunDeps) {
+  mondayDate(review.date);
+  const now = deps.now();
+  const age = now.epochMilliseconds - Temporal.Instant.from(review.checkedAt).epochMilliseconds;
+  if (age < 0 || age > 600000) throw new SafeError('MONDAY_REVIEW_EXPIRED');
+  if (review.slots.length !== 2 || review.slots.some((slot, i) => slot.time !== times[i])) throw new SafeError('MONDAY_REVIEW_BLOCKED');
+  const selectable = review.slots.filter(slot => slot.status === 'ready' && !!slot.target);
+  const slots = selection === 'both' && selectable.length === 2 && selectable.every(slot => !slot.target?.rebooking) ? selectable
+    : selectable.filter(slot => selection === `${slot.target?.rebooking ? 'rebook ' : ''}${times.indexOf(slot.time as MondayTime) + 1}`);
+  if (!slots.length) throw new SafeError('MONDAY_SELECTION_NOT_AVAILABLE');
+  return executeReviewedSlots({ ...review, slots }, deps, now, 'self-service-exact-session-review');
 }
 
 export async function executeDueMondayRelease(time: MondayTime, binding: ChildBinding, deps: MondayRunDeps) {
@@ -154,9 +196,13 @@ function executeReviewedSlots(review: MondayReview, deps: MondayRunDeps, now: Te
     deps.state.set(evidenceKey, { date: review.date, startedAt: now.toString(), status: 'started', results });
     try {
       for (const slot of review.slots) {
-        const target = slot.target!, baseKey = juniorBookingKey(target as JuniorScope);
-        const key = deps.state.get<string>(baseKey + '-active-generation') ?? baseKey, vaultKey = `${key}-scope`;
-        if (key !== baseKey && (!new RegExp('^' + baseKey + '-rebook-[1-9][0-9]*$').test(key) || !deps.state.get(key))) throw new SafeError('MONDAY_PRIOR_APPROVAL_RECONCILIATION_REQUIRED');
+        const target = slot.target!, baseKey = juniorBaseBookingKey(target);
+        const active = deps.state.get<string>(baseKey + '-active-generation') ?? baseKey;
+        if (active !== baseKey && (!new RegExp('^' + baseKey + '-rebook-[1-9][0-9]*$').test(active) || !deps.state.get(active))) throw new SafeError('MONDAY_PRIOR_APPROVAL_RECONCILIATION_REQUIRED');
+        const key = target.rebooking ? juniorBookingKey(target) : active, vaultKey = `${key}-scope`;
+        if (target.rebooking && (source !== 'self-service-exact-session-review' || (active !== key && active !== previousJuniorBookingKey(target)))) {
+          throw new SafeError('MONDAY_PRIOR_APPROVAL_RECONCILIATION_REQUIRED');
+        }
         let scope: JuniorScope;
         if (deps.state.get(key)) {
           const saved = [await deps.vault.get(vaultKey), await deps.vault.get(`junior-now-${slot.time.replace(':', '')}-scope`)];
@@ -165,7 +211,7 @@ function executeReviewedSlots(review: MondayReview, deps: MondayRunDeps, now: Te
           if (!found) throw new SafeError('MONDAY_PRIOR_APPROVAL_RECONCILIATION_REQUIRED');
           scope = found;
         } else {
-          scope = juniorScopeSchema.parse({ ...target, source, approvedAt: now.toString(),
+          scope = juniorScopeSchema.parse({ ...target, source: target.rebooking ? 'explicit-user-rebook-cancelled-class' : source, approvedAt: now.toString(),
             expiresAt: now.add({ minutes: 15 }).toString() });
           await deps.vault.set(vaultKey, scope);
         }

@@ -3,18 +3,19 @@ import { Temporal } from '@js-temporal/polyfill';
 import { z } from 'zod';
 import { KeychainVault, type Vault } from '../src/security/vault.js';
 import { CloudBookingVault } from '../src/security/cloud-booking-vault.js';
+import { installBookingBootstrap, openMigratedBookingVault } from '../src/security/cloud-booking-bootstrap.js';
 import { isAbsolute, join } from 'node:path';
 import { stat } from 'node:fs/promises';
 import { juniorBookingKey } from '../src/classes/junior-booking.js';
 import { State } from '../src/state.js';
 import { SafeError, safeMessage } from '../src/security/errors.js';
-import { loadDavidLloydTokens, loginDavidLloydFromEnvironment } from '../src/investigation/david-lloyd-auth.js';
+import { DL_TOKEN_KEY, dlTokensSchema, loadDavidLloydTokens, loginDavidLloyd, loginDavidLloydFromEnvironment, promptDavidLloydCredentials } from '../src/investigation/david-lloyd-auth.js';
 import { DavidLloydReadApi } from '../src/investigation/david-lloyd-api.js';
 import { ensureSigningCredentials, registerOwnClient, signingHeaders } from '../src/investigation/david-lloyd-signing.js';
-import { prepareScheduledClassClient } from '../src/classes/scheduled-client.js';
+import { prepareReviewedClassClient, prepareScheduledClassClient, verifyCloudClassClient } from '../src/classes/scheduled-client.js';
 import { DirectClassTransport, type CallEvidence } from '../src/classes/controlled-booking.js';
 import { connectCalendar } from '../src/calendar/client.js';
-import { executeMondayReview, executeDueMondayRelease, mondayDate, publicMondayReview, reviewMondayClasses, type MondayRunDeps, type ChildBinding } from '../src/classes/monday-control.js';
+import { executeMondayReview, executeMondaySelection, executeDueMondayRelease, mondayDate, publicMondayReview, reviewMondayClasses, type MondayRunDeps, type ChildBinding } from '../src/classes/monday-control.js';
 
 import { dueMondayRelease, nextMondayReleases } from '../src/classes/weekly-release.js';
 
@@ -22,8 +23,10 @@ const args = process.argv.slice(2), command = args[0] ?? 'interactive';
 let state: State | undefined, prompt: ReturnType<typeof createInterface> | undefined;
 const calls: CallEvidence[] = [];
 const clean = (text: string) => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
-const help = 'Open Book Monday classes.command, or run npm run classes:monday.\nNext weekly openings: npm run classes:monday -- next-releases\nRun one due slot: npm run classes:monday -- release-slot 17:10 (or 18:10)\nCloud sign-in without booking: npm run classes:monday -- cloud-login\nRead-only preview: npm run classes:monday -- preview YYYY-MM-DD\nInteractive review: npm run classes:monday -- interactive [YYYY-MM-DD]\nTimes: 17:10 and 18:10, Edinburgh Corstorphine, verified ages 3–5, £0 only.\nNo recurring schedule is activated.';
+const help = 'Open Book Monday classes.command, or run npm run classes:monday -- manage [YYYY-MM-DD].\nNext weekly openings: npm run classes:monday -- next-releases\nRun one due slot: npm run classes:monday -- release-slot 17:10 (or 18:10)\nCloud sign-in without booking: npm run classes:monday -- cloud-login\nRead-only preview: npm run classes:monday -- preview YYYY-MM-DD\nTimes: 17:10 and 18:10, Edinburgh Corstorphine, verified ages 3–5, £0 only.';
 const secretFile = process.env.PAIOS_BOOKING_CREDENTIALS_FILE;
+const bootstrap = process.env.PAIOS_BOOKING_BOOTSTRAP;
+const cloudConfigured = !!(secretFile || bootstrap);
 const requireDlMember = async (accessToken: string) => {
   const member = await new DavidLloydReadApi(accessToken).memberAccess();
   if (!member.memberReadAccepted || !member.homeClubMatchesCorstorphine || !member.classBookingRight) {
@@ -32,10 +35,14 @@ const requireDlMember = async (accessToken: string) => {
 };
 async function requireCloudState() {
   const dir = process.env.PAIOS_STATE_DIR;
-  if (!secretFile || !dir || !isAbsolute(dir) || !(await stat(join(dir, 'state.sqlite')).catch(() => undefined))?.isFile()) {
+  if (!cloudConfigured || !dir || !isAbsolute(dir) || !(await stat(join(dir, 'state.sqlite')).catch(() => undefined))?.isFile()) {
     throw new SafeError('CLOUD_SECRET_BINDING_AND_EXISTING_ATTEMPT_STORE_REQUIRED');
   }
-  return secretFile;
+}
+async function openWorkerVault(store: State) {
+  if (bootstrap) return openMigratedBookingVault(bootstrap, store);
+  if (secretFile) return await CloudBookingVault.open(secretFile, store);
+  return new KeychainVault();
 }
 async function loadVerifiedChild(vault: Vault): Promise<ChildBinding> {
   const schema = z.object({ encodedContactId: z.string().min(1), expectedFirstName: z.string().min(1) });
@@ -43,10 +50,72 @@ async function loadVerifiedChild(vault: Vault): Promise<ChildBinding> {
   if (!parsed.success) throw new SafeError('MONDAY_VERIFIED_CHILD_BINDING_REQUIRED');
   return parsed.data;
 }
+async function verifyLinkedMember(accessToken: string, binding: ChildBinding) {
+  await requireDlMember(accessToken);
+  const transport = new DirectClassTransport(accessToken, calls, fetch, { documentedHeaders: true });
+  const associates = z.object({ members: z.array(z.object({ encodedContactId: z.string() })) })
+    .safeParse(await transport.call('GET', '/members/me/associates'));
+  if (!associates.success || associates.data.members.filter(member => member.encodedContactId === binding.encodedContactId).length !== 1) {
+    throw new SafeError('DL_LINKED_CHILD_UNVERIFIED');
+  }
+}
+async function loadMacMember(vault: Vault, store: State, binding: ChildBinding) {
+  return store.locked('scheduled-dl-client', async () => {
+    const key = 'scheduled-dl-token-refresh', prior = store.get<{ phase: string }>(key);
+    const saved = dlTokensSchema.safeParse(await vault.get(DL_TOKEN_KEY));
+    if (prior?.phase !== 'declined' && saved.success && saved.data.expiresAt > Date.now() + 60000) return saved.data;
+    if (prior?.phase === 'unknown') throw new SafeError('DL_SCHEDULED_REFRESH_RECONCILIATION_REQUIRED');
+    if (prior?.phase !== 'declined' && saved.success && saved.data.refreshToken) {
+      const at = new Date().toISOString();
+      store.set(key, { phase: 'unknown', at });
+      try {
+        const token = await loadDavidLloydTokens(vault);
+        if (!token) throw new SafeError('DL_REAUTHENTICATION_REQUIRED');
+        store.set(key, { phase: 'verified', at });
+        return token;
+      } catch (error) {
+        if (!(error instanceof SafeError) || !/^DL_REFRESH_HTTP_(400|401)$/.test(error.code)) throw error;
+        store.set(key, { phase: 'declined', at });
+      }
+    }
+    console.log('\nDavid Lloyd needs you to sign in again. Use the secure sign-in dialog.');
+    const login = await promptDavidLloydCredentials();
+    try {
+      await loginDavidLloyd(login, vault, fetch, Date.now(), async token => {
+        if (!token.refreshToken) throw new SafeError('DL_CLOUD_REFRESH_TOKEN_MISSING');
+        await verifyLinkedMember(token.accessToken, binding);
+      });
+    } finally { login.username = ''; login.password = ''; }
+    const token = await loadDavidLloydTokens(vault);
+    if (!token) throw new SafeError('DL_REAUTHENTICATION_REQUIRED');
+    store.set(key, { phase: 'verified', at: new Date().toISOString() });
+    return token;
+  });
+}
 try {
   if (['help', '--help', '-h'].includes(command)) { console.log(help); }
   else if (command === 'next-releases' && args.length === 1) {
     console.log(JSON.stringify(nextMondayReleases(Temporal.Now.instant()), null, 2));
+  }
+  else if (command === 'cloud-init' && args.length === 1) {
+    if (process.env.LIVE_BOOKING_ENABLED === 'true' || !bootstrap || !process.env.PAIOS_STATE_DIR) {
+      throw new SafeError('CLOUD_BOOKING_BOOTSTRAP_REQUIRED');
+    }
+    console.log(JSON.stringify(await installBookingBootstrap(bootstrap, process.env.PAIOS_STATE_DIR)));
+  }
+  else if ((command === 'cloud-signed-check' || command === 'cloud-state-check') && args.length === 1) {
+    if (process.env.LIVE_BOOKING_ENABLED === 'true') throw new SafeError('DISABLE_LIVE_BOOKING_BEFORE_CLOUD_LOGIN');
+    await requireCloudState();
+    state = new State();
+    const vault = await openWorkerVault(state);
+    if (command === 'cloud-signed-check') {
+      const binding = await loadVerifiedChild(vault);
+      console.log(JSON.stringify(await verifyCloudClassClient(binding.encodedContactId, vault, state)));
+    } else {
+      const accepted = state.get<{ identityVerified: boolean }>('cloud-signed-acceptance');
+      if (!accepted?.identityVerified) throw new SafeError('CLOUD_SIGNED_ACCEPTANCE_REQUIRED');
+      console.log(JSON.stringify({ persistedSignedAcceptanceVerified: true, bookingWrites: 0 }));
+    }
   }
   else if (command === 'cloud-login-check' && args.length === 1) {
     if (process.env.LIVE_BOOKING_ENABLED === 'true') throw new SafeError('DISABLE_LIVE_BOOKING_BEFORE_CLOUD_LOGIN');
@@ -70,9 +139,9 @@ try {
   }
   else if (command === 'cloud-login' && args.length === 1) {
     if (process.env.LIVE_BOOKING_ENABLED === 'true') throw new SafeError('DISABLE_LIVE_BOOKING_BEFORE_CLOUD_LOGIN');
-    const file = await requireCloudState();
+    await requireCloudState();
     state = new State();
-    const vault = await CloudBookingVault.open(file, state);
+    const vault = await openWorkerVault(state);
     const binding = await loadVerifiedChild(vault);
     const store = state;
     const result = await store.locked('scheduled-dl-client', async () => {
@@ -80,13 +149,7 @@ try {
         store.get<{ phase: string }>(key)?.phase === 'unknown')) throw new SafeError('DL_CLOUD_AUTH_RECONCILIATION_REQUIRED');
       await loginDavidLloydFromEnvironment(process.env, vault, async token => {
         if (!token.refreshToken) throw new SafeError('DL_CLOUD_REFRESH_TOKEN_MISSING');
-        await requireDlMember(token.accessToken);
-        const transport = new DirectClassTransport(token.accessToken, calls, fetch, { documentedHeaders: true });
-        const associates = z.object({ members: z.array(z.object({ encodedContactId: z.string() })) })
-          .safeParse(await transport.call('GET', '/members/me/associates'));
-        if (!associates.success || associates.data.members.filter(member => member.encodedContactId === binding.encodedContactId).length !== 1) {
-          throw new SafeError('DL_CLOUD_LINKED_CHILD_UNVERIFIED');
-        }
+        await verifyLinkedMember(token.accessToken, binding);
       });
       if (store.get<{ phase: string }>('scheduled-dl-token-refresh')?.phase === 'declined') {
         store.set('scheduled-dl-token-refresh', { phase: 'verified', at: new Date().toISOString(), source: 'explicit-cloud-login' });
@@ -96,13 +159,16 @@ try {
     console.log(JSON.stringify(result));
   }
   else {
-    if (!['interactive', 'preview', 'release-slot'].includes(command) || args.length > 2 || (command === 'preview' && !args[1])) throw new SafeError('MONDAY_COMMAND_INVALID');
-    if (command === 'interactive' && (!process.stdin.isTTY || !process.stdout.isTTY)) throw new SafeError('MONDAY_INTERACTIVE_TERMINAL_REQUIRED');
+    if (!['manage', 'interactive', 'preview', 'release-slot'].includes(command) || args.length > 2 || (command === 'preview' && !args[1])) throw new SafeError('MONDAY_COMMAND_INVALID');
+    const manage = command === 'manage';
+    const interactive = manage || command === 'interactive';
+    if (interactive && (!process.stdin.isTTY || !process.stdout.isTTY)) throw new SafeError('MONDAY_INTERACTIVE_TERMINAL_REQUIRED');
+    if (manage && (process.platform !== 'darwin' || cloudConfigured)) throw new SafeError('MONDAY_MANAGE_REQUIRES_MAC_KEYCHAIN');
     const release = command === 'release-slot' ? dueMondayRelease(Temporal.Now.instant(), args[1] ?? '') : undefined;
     let date = release?.date ?? args[1];
-    if (command === 'interactive') {
+    if (interactive) {
       prompt = createInterface({ input: process.stdin, output: process.stdout });
-      console.log('\nPAIOS — Monday junior classes\nEdinburgh Corstorphine · 17:10 and 18:10 · Europe/London\n');
+      console.log('\nDavid Lloyd — Monday junior classes\nEdinburgh Corstorphine · 17:10 and 18:10 · Europe/London\n');
       if (!date) {
         const today = Temporal.Now.plainDateISO('Europe/London');
         const next = today.add({ days: (8 - today.dayOfWeek) % 7 || 7 }).toString();
@@ -110,13 +176,13 @@ try {
       }
     }
     mondayDate(date!);
-    if (secretFile || process.platform !== 'darwin') await requireCloudState();
+    if (cloudConfigured || process.platform !== 'darwin') await requireCloudState();
     state = new State();
-    const vault = secretFile ? await CloudBookingVault.open(secretFile, state) : new KeychainVault();
+    const vault = await openWorkerVault(state);
     const binding = await loadVerifiedChild(vault);
-    const token = await loadDavidLloydTokens(vault);
+    const token = manage ? await loadMacMember(vault, state, binding) : await loadDavidLloydTokens(vault);
     if (!token) throw new SafeError('DL_REAUTHENTICATION_REQUIRED');
-    const dlOnly = !!release && process.env.PAIOS_BOOKING_DL_ONLY === 'true';
+    const dlOnly = manage || (!!release && process.env.PAIOS_BOOKING_DL_ONLY === 'true');
     let family: { calendar: Awaited<ReturnType<typeof connectCalendar>>; id: string } | undefined;
     if (!dlOnly) {
       const calendar = await connectCalendar(vault, state), id = state.get<string>('family-calendar');
@@ -124,17 +190,24 @@ try {
       await calendar.assertFamily(id);
       family = { calendar, id };
     }
-    const readTransport = new DirectClassTransport(token.accessToken, calls, fetch, { documentedHeaders: true });
+    let readTransport = new DirectClassTransport(token.accessToken, calls, fetch, { documentedHeaders: true });
     const conflictCount = async (start: string, end: string) => family ? (await family.calendar.busy(family.id, [], start, end)).length : 0;
     const now = () => Temporal.Now.instant();
-    const deps: MondayRunDeps = { state, vault, now, transport: readTransport, conflictCount,
+    const deps: MondayRunDeps = { state, vault, now, transport: { call: (...args) => readTransport.call(...args) }, conflictCount,
       liveEnabled: () => state!.get('live-booking-kill') !== true && (release ? process.env.LIVE_BOOKING_ENABLED === 'true' : process.env.LIVE_BOOKING_ENABLED !== 'false'),
       onResult: result => console.log(`\n${result.time}: confirmed${result.reused ? ' (existing reservation)' : ''}${result.familyCalendarReadback ? ' and Family calendar verified' : ''}.`),
       signedTransport: async scope => {
+        if (manage) {
+          const ready = await prepareReviewedClassClient(scope, vault, state!);
+          readTransport = new DirectClassTransport(ready.token.accessToken, calls, fetch, { documentedHeaders: true });
+          return new DirectClassTransport(ready.token.accessToken, calls, fetch, { documentedHeaders: true, maxOccupancy: scope.maxOccupancy,
+            signingHeaders: (method, path, body) => signingHeaders(ready.credentials, method, path, body) });
+        }
         const prior = state!.get<{ phase: string; codes?: string[] }>('david-lloyd-own-client-registration');
         if (release) {
           const acceptance = await vault.get<{ child: string; bookingKey: string }>('weekly-junior-write-proof');
-          if (!secretFile || acceptance?.child !== binding.encodedContactId ||
+          if (!cloudConfigured || (bootstrap && !state!.get<{ identityVerified: boolean }>('cloud-signed-acceptance')?.identityVerified) ||
+            acceptance?.child !== binding.encodedContactId ||
             state!.get<{ phase: string }>(acceptance.bookingKey)?.phase !== 'confirmed') {
             throw new SafeError('MONDAY_CLOUD_DEPLOYMENT_VERIFICATION_REQUIRED');
           }
@@ -176,15 +249,25 @@ try {
       const results = await executeDueMondayRelease(release.time, binding, deps);
       console.log(JSON.stringify({ date: release.date, results }, null, 2));
     } else {
-      const review = await reviewMondayClasses(date!, binding, { transport: readTransport, conflictCount, now });
+      const review = await reviewMondayClasses(date!, binding, { transport: readTransport, conflictCount, now, rebookingState: manage ? state : undefined });
       if (command === 'preview') console.log(JSON.stringify(publicMondayReview(review), null, 2));
       else {
         console.log(`\n${clean(binding.expectedFirstName)} — Monday ${date}\n`);
-        for (const slot of review.slots) {
-          console.log(`${slot.time}${slot.endTime ? '–' + slot.endTime : ''}  ${clean(slot.title ?? 'No unique matching class')}`);
-          console.log(`  ${slot.status === 'confirmed' ? 'Already confirmed — reuse reservation and sync Family' : slot.status === 'ready' ? `Ready · £0 · ${slot.spaces} places currently shown` : 'Blocked: ' + slot.reasons.join('; ')}`);
+        for (const [index, slot] of review.slots.entries()) {
+          console.log(`${manage ? `${index + 1}. ` : ''}${slot.time}${slot.endTime ? '–' + slot.endTime : ''}  ${clean(slot.title ?? 'No unique matching class')}`);
+          console.log(`  ${slot.status === 'confirmed' ? (manage ? 'Already confirmed in David Lloyd' : 'Already confirmed — reuse reservation and sync Family') : slot.status === 'ready' ? `${slot.target?.rebooking ? 'Cancelled · available to rebook' : 'Ready'} · £0 · ${slot.spaces} places currently shown` : 'Blocked: ' + slot.reasons.join('; ')}`);
         }
-        if (review.slots.some(s => s.status === 'blocked')) console.log('\nNothing submitted. Resolve the displayed blocker, then preview again.');
+        if (manage) {
+          const choices = review.slots.flatMap((slot, i) => slot.status === 'ready' ? [slot.target?.rebooking ? `rebook ${i + 1}` : String(i + 1)] : []);
+          if (!choices.length || !deps.liveEnabled()) console.log('\nNo new booking submitted.');
+          else {
+            if (choices.length === 2 && choices.every(choice => /^\d$/.test(choice))) choices.push('both');
+            console.log('\nYour choice confirms the displayed £0 booking. If PAIOS needs to reconnect its device, David Lloyd may sign out another device.');
+            const choice = (await prompt!.question(`Type ${choices.join(' or ')} to continue, or press Enter to exit: `)).trim().toLowerCase();
+            if (choice) await executeMondaySelection(review, choice, deps);
+          }
+        }
+        else if (review.slots.some(s => s.status === 'blocked')) console.log('\nNothing submitted. Resolve the displayed blocker, then preview again.');
         else {
           console.log('\nThis confirms these two exact classes. Existing reservations are reused.\nNew bookings are limited to £0; no waitlists, substitutions or cancellations.');
           const answer = (await prompt!.question(`Type BOOK ${date} to book/sync, or press Enter to exit: `)).trim();

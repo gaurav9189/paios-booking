@@ -4,7 +4,7 @@ import { State } from '../../src/state.js';
 import type { Vault } from '../../src/security/vault.js';
 import type { ClassTransport } from '../../src/classes/controlled-booking.js';
 import { bookJuniorClass, juniorBookingKey, type JuniorScope } from '../../src/classes/junior-booking.js';
-import { executeDueMondayRelease, executeMondayReview, mondayDate, publicMondayReview, reviewMondayClasses } from '../../src/classes/monday-control.js';
+import { executeDueMondayRelease, executeMondayReview, executeMondaySelection, mondayDate, publicMondayReview, reviewMondayClasses } from '../../src/classes/monday-control.js';
 import { nextMondayReleases } from '../../src/classes/weekly-release.js';
 
 function fixture() {
@@ -52,6 +52,48 @@ function fixture() {
   return { state, values, vault, binding, member, child, sessions, bookings, occupancy, call, deps, review };
 }
 describe('self-service Monday junior control', () => {
+  it('allows booking a single displayed available slot while the other remains full', async () => {
+    const f = fixture();
+    try {
+      f.occupancy[0]!.currentOccupancy = f.occupancy[0]!.maxOccupancy;
+      const review = await f.review();
+      expect(review.slots.map(s => s.status)).toEqual(['blocked', 'ready']);
+      await expect(executeMondaySelection(review, 'both', f.deps)).rejects.toThrow('MONDAY_SELECTION_NOT_AVAILABLE');
+      expect(f.deps.signedTransport).not.toHaveBeenCalled();
+      const result = await executeMondaySelection(review, '2', f.deps);
+      expect(result.map(s => s.time)).toEqual(['18:10']);
+      expect(f.bookings.map(b => b.startTime)).toEqual(['18:10']);
+    } finally { f.state.close(); }
+  });
+  it('offers only explicit rebooking of the verified cancellation and keeps the other class confirmed', async () => {
+    const f = fixture();
+    try {
+      await executeMondayReview(await f.review(), 'BOOK 2026-11-23', f.deps);
+      const old = f.bookings[0];
+      old.status = 'cancelled';
+      old.bookingReference = old.bookingReference.split('/')[0];
+      const review = await reviewMondayClasses('2026-11-23', f.binding, { ...f.deps, rebookingState: f.state });
+      expect(review.slots.map(s => s.status)).toEqual(['ready', 'confirmed']);
+      expect(review.slots[0]?.target?.rebooking?.generation).toBe(1);
+      f.deps.signedTransport.mockClear();
+      await expect(executeMondaySelection(review, '1', f.deps)).rejects.toThrow('MONDAY_SELECTION_NOT_AVAILABLE');
+      expect(f.deps.signedTransport).not.toHaveBeenCalled();
+      const result = await executeMondaySelection(review, 'rebook 1', f.deps);
+      expect(result.map(s => s.time)).toEqual(['17:10']);
+      expect(f.bookings.filter(b => b.status === 'confirmed').map(b => b.startTime).sort()).toEqual(['17:10', '18:10']);
+      expect(f.deps.signedTransport.mock.calls).toHaveLength(1);
+    } finally { f.state.close(); }
+  });
+  it('does not offer another booking if an earlier reservation disappears without cancellation proof', async () => {
+    const f = fixture();
+    try {
+      await executeMondaySelection(await f.review(), '1', f.deps);
+      f.bookings.length = 0;
+      const review = await reviewMondayClasses('2026-11-23', f.binding, { ...f.deps, rebookingState: f.state });
+      expect(review.slots[0]).toMatchObject({ status: 'blocked' });
+      expect(review.slots[0]?.target?.rebooking).toBeUndefined();
+    } finally { f.state.close(); }
+  });
   it('reconciles the active rebooking generation through the ordinary Monday control without another submission',async()=>{
     const f=fixture();try{
       await executeMondayReview(await f.review(),'BOOK 2026-11-23',f.deps);
