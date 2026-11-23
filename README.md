@@ -2,7 +2,7 @@
 
 The guarded direct API worker for the approved Monday junior classes. Both controlled junior transactions and explicit own-client recovery have real proof. This package supplies the release runner and mandatory fresh-token/device gate; deployment still requires a secure credential binding, verified persistent state, and a confirmed cloud schedule.
 
-Install locked dependencies with Node 24.4+ and OpenSSL, then run npm run build and npm test. Preview without booking using npm run classes:monday -- preview YYYY-MM-DD. Read next releases with npm run classes:releases.
+Install locked dependencies with Node 24.4+, Bash and OpenSSL, then run npm run build and npm test. Preview without booking using npm run classes:monday -- preview YYYY-MM-DD. Read next releases with npm run classes:releases.
 
 The two independent scheduled commands are npm run classes:monday -- release-slot 17:10 and npm run classes:monday -- release-slot 18:10, Saturdays at the matching Europe/London times. The runner rejects other times. Use one persistent cloud chat/worker and one durable state database. Set PAIOS_STATE_DIR to its existing private directory and PAIOS_BOOKING_CREDENTIALS_FILE to the managed secret binding. Keep live execution disabled until protected provider/Google reads, restart persistence and own-client readiness have been verified in cloud.
 

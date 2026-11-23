@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { signingHeaders, unwrapOwnSigningKey, provisionOwnSigningCredentials, registerOwnClient, ensureSigningCredentials } from '../../src/investigation/david-lloyd-signing.js';
 import { generateKeyPairSync, publicEncrypt, constants, createPublicKey } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { State } from '../../src/state.js';
 import type { Vault } from '../../src/security/vault.js';
 
@@ -93,15 +96,20 @@ describe('independent client HMAC', () => {
         const { publicKey } = JSON.parse(init!.body as string);
         const pem = createPublicKey({ key: Buffer.from(publicKey, 'base64'), format: 'der', type: 'spki' })
           .export({ format: 'pem', type: 'spki' });
-        const encrypted = await new Promise<Buffer>((resolve, reject) => {
-          const child = spawn('openssl', ['pkeyutl', '-encrypt', '-pubin', '-inkey', '/dev/fd/3',
-            '-pkeyopt', 'rsa_padding_mode:oaep', '-pkeyopt', 'rsa_oaep_md:sha256', '-pkeyopt', 'rsa_mgf1_md:sha1'],
-          { stdio: ['pipe', 'pipe', 'ignore', 'pipe'] });
-          const chunks: Buffer[] = []; child.stdout!.on('data', b => chunks.push(b)); child.on('error', reject);
-          child.on('close', code => code === 0 ? resolve(Buffer.concat(chunks)) : reject(new Error('fixture encryption failed')));
-          (child.stdio[3] as import('node:stream').Writable).end(pem); child.stdin!.end('synthetic-provider-issued-key');
-        });
-        return Response.json({ key: encrypted.toString('base64'), expirationTimestamp: Math.floor(Date.now() / 1000) + 3600 });
+        const fixtureDir = mkdtempSync(join(tmpdir(), 'paios-signing-test-'));
+        try {
+          const publicKeyPath = join(fixtureDir, 'public.pem');
+          writeFileSync(publicKeyPath, pem);
+          const encrypted = execFileSync('openssl', [
+            'pkeyutl', '-encrypt', '-pubin', '-inkey', publicKeyPath,
+            '-pkeyopt', 'rsa_padding_mode:oaep',
+            '-pkeyopt', 'rsa_oaep_md:sha256',
+            '-pkeyopt', 'rsa_mgf1_md:sha1',
+          ], { input: 'synthetic-provider-issued-key', stdio: 'pipe' });
+          return Response.json({ key: encrypted.toString('base64'), expirationTimestamp: Math.floor(Date.now() / 1000) + 3600 });
+        } finally {
+          rmSync(fixtureDir, { recursive: true, force: true });
+        }
       });
       expect(Buffer.from(result.secretKeyBase64, 'base64').toString()).toBe('synthetic-provider-issued-key');
       expect(result.clientId).toBe(credentials.clientId);

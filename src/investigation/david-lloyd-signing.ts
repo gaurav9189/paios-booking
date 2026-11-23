@@ -145,7 +145,9 @@ export function signingHeaders(credentials: SigningCredentials, method: string, 
 /** Android OAEP uses SHA-256 with MGF1 SHA-1; Node's default OAEP MGF differs. Keys stay on pipes. */
 export async function unwrapOwnSigningKey(privateKeyPem: string, encryptedKeyBase64: string): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const child = spawn('openssl', ['pkeyutl', '-decrypt', '-inkey', '/dev/fd/3',
+    // Node uses a socket for fd 3 on Linux. Bash process substitution gives OpenSSL a pipe it can reopen.
+    const child = spawn('bash', [
+      '-c', 'exec openssl pkeyutl -decrypt -inkey <(cat <&3) "$@"', 'openssl',
       '-pkeyopt', 'rsa_padding_mode:oaep', '-pkeyopt', 'rsa_oaep_md:sha256', '-pkeyopt', 'rsa_mgf1_md:sha1'],
     { stdio: ['pipe', 'pipe', 'ignore', 'pipe'] });
     const chunks: Buffer[] = [];
